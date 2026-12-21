@@ -709,6 +709,9 @@ def calc_model3(stock):
 
 # ── Momentum (price history) ──────────────────────────────────────────────────
 
+MOMENTUM_MAX_AGE_HOURS = 12   # re-fetch price history at most this old (one nightly run)
+
+
 def calc_rsi(closes, period=14):
     if len(closes) < period + 1:
         return None
@@ -946,6 +949,9 @@ def main():
         sleep_sec=SLEEP_SEC,
         max_retries=MAX_RETRIES,
         progress_every=20,
+        # Prices and RSI must be current. Without an age limit run_batches skips
+        # every ticker already in model_cache.json, so they froze at first fetch.
+        max_age_hours=MOMENTUM_MAX_AGE_HOURS,
     )
 
     # Merge momentum into stocks
