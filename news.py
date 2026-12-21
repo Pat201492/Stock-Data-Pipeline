@@ -7,7 +7,7 @@ from datetime import datetime
 import config
 warnings.filterwarnings("ignore")
 
-from yf_client import yf_ticker, is_empty, EmptyUpstreamResponse, tolerate_empties
+from yf_client import yf_ticker, pace, is_empty, EmptyUpstreamResponse, tolerate_empties
 from data_utils import sf
 from database import SessionLocal, News, Stock, PriceHistory, init_db
 
@@ -27,11 +27,27 @@ def sentiment_score(text):
         return 0.0
 
 
-def fetch_and_store_news(ticker, db, limit=10):
+def fetch_articles(ticker, limit=10):
+    """Recent articles for a ticker. Ticker.news has been failing ("YAHOO! FINANCE IS
+    CURRENTLY DOWN") while Yahoo's search endpoint still serves news, so that's the
+    fallback. Both shapes (nested "content" and flat) are parsed below."""
     try:
-        t = yf_ticker(ticker)
-        articles = (t.news or [])[:limit]
+        articles = yf_ticker(ticker).news or []
     except Exception:
+        articles = []
+    if not articles:
+        try:
+            import yfinance as yf
+            pace()
+            articles = yf.Search(ticker, news_count=limit, max_results=0).news or []
+        except Exception:
+            articles = []
+    return articles[:limit]
+
+
+def fetch_and_store_news(ticker, db, limit=10):
+    articles = fetch_articles(ticker, limit)
+    if not articles:
         return 0
 
     saved = 0

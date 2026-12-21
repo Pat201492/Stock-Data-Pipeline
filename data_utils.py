@@ -14,6 +14,7 @@ Provides:
 """
 
 import json, math, time, os
+from datetime import datetime, timedelta, timezone
 import config
 
 
@@ -100,11 +101,38 @@ def save_cache(cache, path):
         json.dump(cache, f, indent=2)
 
 
+# ── Fetch timestamps ─────────────────────────────────────────────────────────
+# When each cache entry was last fetched lives in a sidecar file next to the cache
+# (<cache>.fetched.json), so the cached records themselves — which become the JSON
+# exports and DB rows — stay unchanged.
+
+def _stamps_path(cache_path):
+    return f"{cache_path}.fetched.json"
+
+def load_stamps(cache_path):
+    return load_cache(_stamps_path(cache_path))
+
+def _now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+def is_older_than(stamp, max_age_hours, now=None):
+    """True if the ISO timestamp is missing, unreadable, or older than max_age_hours."""
+    if not stamp:
+        return True
+    try:
+        t = datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return True
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return (now or datetime.now(timezone.utc)) - t > timedelta(hours=max_age_hours)
+
+
 # ── Batch runner with retry ───────────────────────────────────────────────────
 
 def run_batches(items, fetch_fn, cache, cache_path,
                 batch_size=None, sleep_sec=None, max_retries=None,
-                progress_every=10):
+                progress_every=10, max_age_hours=None):
     """
     Generic batch processor used by all three fetch scripts.
 
@@ -118,6 +146,9 @@ def run_batches(items, fetch_fn, cache, cache_path,
     sleep_sec   : seconds to wait between batches
     max_retries : how many times to retry failed tickers
     progress_every : print progress line every N batches
+    max_age_hours  : also re-fetch cached entries fetched longer ago than this
+                     (or never stamped). None = a cached entry is never re-fetched.
+                     A failed re-fetch keeps the old entry.
 
     Returns
     -------
@@ -133,7 +164,15 @@ def run_batches(items, fetch_fn, cache, cache_path,
     # so importing data_utils (api.py, tests, …) never pulls in yfinance.
     import yf_client
 
-    need  = [t for t in items if t not in cache]
+    stamps = load_stamps(cache_path)
+    now = datetime.now(timezone.utc)
+    need  = [t for t in items
+             if t not in cache
+             or (max_age_hours is not None and is_older_than(stamps.get(t), max_age_hours, now))]
+    if max_age_hours is not None:
+        refresh = sum(1 for t in need if t in cache)
+        if refresh:
+            print(f"  {refresh} cached entries older than {max_age_hours}h — re-fetching")
     if not need:
         print(f"  All {len(items)} already in cache — skipping fetch")
         return cache
@@ -152,8 +191,10 @@ def run_batches(items, fetch_fn, cache, cache_path,
                   f"({i+1}–{min(i+batch_size, total)})  {pct_done}%")
         results, errs = fetch_fn(batch)
         cache.update(results)
+        _stamp(stamps, results)
         failed.extend(errs)
         save_cache(cache, cache_path)
+        save_cache(stamps, _stamps_path(cache_path))
         # A whole batch failing is the rate-limit signal — back off hard so the
         # rest of the run isn't lost (this is what wiped commodities/options).
         if errs and len(errs) == len(batch):
@@ -172,8 +213,10 @@ def run_batches(items, fetch_fn, cache, cache_path,
         for i in range(0, len(failed), batch_size):
             results, errs = fetch_fn(failed[i:i + batch_size])
             cache.update(results)
+            _stamp(stamps, results)
             next_failed.extend(errs)
             save_cache(cache, cache_path)
+            save_cache(stamps, _stamps_path(cache_path))
             time.sleep(sleep_sec)
         failed = next_failed
 
@@ -181,6 +224,12 @@ def run_batches(items, fetch_fn, cache, cache_path,
         print(f"  ⚠️  Gave up on {len(failed)} tickers: {failed[:8]}")
 
     return cache
+
+
+def _stamp(stamps, results):
+    now = _now_iso()
+    for k in results:
+        stamps[k] = now
 
 
 # ── DataFrame helpers ─────────────────────────────────────────────────────────

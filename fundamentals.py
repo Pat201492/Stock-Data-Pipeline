@@ -582,7 +582,7 @@ def extract_fundamentals(ticker, yft):
         "eps_ttm":      fmt(info.get("trailingEps")),
         "eps_fwd":      fmt(info.get("forwardEps")),
         "bvps":         bvps,
-        "div_yield":    fmt((info.get("dividendYield") or 0) * 100),
+        "div_yield":    fmt(div_yield_pct(info, price)),
         "beta":         fmt(info.get("beta")),
         # Analyst
         "analyst_mean": fmt(info.get("targetMeanPrice")),
@@ -688,30 +688,23 @@ def fetch_batch(tickers):
     return results, failed
 
 
+def div_yield_pct(info, price=None):
+    """Dividend yield in percent (5.84 means 5.84%).
+
+    Yahoo now reports `dividendYield` already in percent (VZ 5.84), so the old
+    `* 100` turned it into 584. `trailingAnnualDividendYield` is still a fraction.
+    """
+    dy = sf(info.get("dividendYield"))
+    if dy is not None:
+        return dy
+    rate = sf(info.get("dividendRate"))
+    if rate is not None and price:
+        return rate / price * 100
+    trailing = sf(info.get("trailingAnnualDividendYield"))
+    return trailing * 100 if trailing is not None else 0.0
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
-
-def _fresh_tickers(tickers):
-    """Return tickers whose DB row is recent AND actually populated. A recent but
-    sparse row (e.g. the bulk yfinance fetch failed for it) is NOT treated as
-    fresh, so it gets retried next run instead of being skipped for STALE_DAYS."""
-    try:
-        from database import SessionLocal, Fundamentals
-        from datetime import datetime as _dt
-        db = SessionLocal()
-        rows = (
-            db.query(Fundamentals.ticker, Fundamentals.last_updated, Fundamentals.data_quality)
-            .filter(Fundamentals.ticker.in_(tickers))
-            .all()
-        )
-        db.close()
-        fresh = set()
-        for ticker, updated, dq in rows:
-            if updated and (_dt.utcnow() - updated).days < STALE_DAYS and (dq or 0) >= 50:
-                fresh.add(ticker)
-        return fresh
-    except Exception:
-        return set()
-
 
 def main():
     print("=" * 55)
@@ -746,10 +739,11 @@ def main():
             print(f"❌ {UNIVERSE_FILE} not found — run universe.py first")
             return
 
-    # Skip tickers that are fresh in the DB
-    fresh = _fresh_tickers(tickers)
-    stale = [t for t in tickers if t not in fresh]
-    print(f"Fresh (skip): {len(fresh)}  |  Stale (fetch): {len(stale)}")
+    # Which tickers to fetch is decided by when each was last fetched (the cache's
+    # sidecar timestamps, see run_batches). The DB's last_updated can't be used:
+    # _save_to_db stamps every row on every run, cached ones included, so nothing
+    # ever looked stale and cached fundamentals (prices included) never refreshed.
+    stale = tickers
 
     cache = load_cache(CACHE_FILE)
     print(f"JSON cache: {len(cache)} entries")
@@ -774,6 +768,7 @@ def main():
         batch_size=BATCH_SIZE,
         sleep_sec=SLEEP_SEC,
         max_retries=MAX_RETRIES,
+        max_age_hours=STALE_DAYS * 24,
     )
 
     # Build final output — merge rank + cap_size from universe, deduplicate
